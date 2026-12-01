@@ -64,6 +64,53 @@ Run it again on a newer snapshot and it rewrites only year files whose content
 changed and copies only attachments that are not already in the vault. The
 same snapshot always produces byte-identical files.
 
+### Classifying conversations
+
+Many conversations are verification codes, promotions or scams. `classify`
+labels each conversation `personal`, `automated`, `marketing`, `spam`,
+`wrong_number` or `undecided`, and `export --hide` moves the ones you choose
+out of the way. Nothing is deleted.
+
+```sh
+imessage-md classify --snapshot ~/Backups/messages-snapshot [--model]
+imessage-md labels sheet --snapshot ~/Backups/messages-snapshot --vault ~/Obsidian/Messages
+imessage-md labels eval  --snapshot ~/Backups/messages-snapshot --vault ~/Obsidian/Messages --threshold 0.9
+imessage-md export --snapshot ~/Backups/messages-snapshot --out ~/Obsidian/Messages --hide spam,marketing
+```
+
+`classify` writes `imessage-md-labels.tsv` in the snapshot directory (`--labels`
+for another path): one row per conversation with its category, its source
+(`rule:<name>`, `model` or `human`) and confidence. Rules, first match wins:
+you replied (`replied`) or every member is in Contacts (`contacts`): personal;
+a short code or business id is spam on a scam phrase (`scam_phrase`), marketing
+on an opt-out phrase like "reply STOP" (`opt_out`), else automated. Everything
+else is `undecided`. A rerun only reclassifies conversations that are new or
+have new messages, and never changes a human label.
+
+`--model` sends each undecided conversation to the local decide model through
+`soh local decide` (from SoHoT; `IMESSAGE_MD_SOH` names another executable): the
+first 20 messages as text, senders shown as Me, Contact or Unknown-N,
+attachments as `[attachment]`. The answer and its probability are recorded but
+only label the conversation for categories listed on the file's `# trusted:`
+line. If soh refuses (for example while another job holds the GPU) the run
+stops, keeps what it has and says how many remain; run it again later.
+Message text goes only to soh.
+
+`labels sheet` writes `<vault>/_review/labels.md`: a sample (`--n`, default 100)
+spread over rule, sender kind and model answer, one line per conversation with
+a link to it. Type a category after `human::` on the lines you check.
+`labels eval` reads them into the labels file and prints precision and recall
+for the rules and for the model, with confusion tables. With `--threshold` it
+lists the model categories precise enough to trust; `--write-trusted` writes
+them to the `# trusted:` line. The sample is stratified, so read recall as a
+rough guide.
+
+`export --hide <categories>` puts those conversations under
+`_filtered/<category>/<folder>/` instead of the top level. Without `--hide`
+nothing is filtered, and folders hidden by an earlier run move back. Human
+labels win over the model and the rules. Edit labels only in the `human`
+column or through the sheet.
+
 ## Output layout
 
 ```
@@ -80,6 +127,12 @@ same snapshot always produces byte-identical files.
   _unfiled/
     +15550109999/
       2017.md
+  _filtered/                    only with export --hide
+    spam/
+      +15550107777/
+        2024.md
+  _review/
+    labels.md                   written by labels sheet
 ```
 
 - A conversation folder is named after the group's name, or the contact names
@@ -147,7 +200,9 @@ This repository is public, and message content never enters it.
 - Tests build a tiny synthetic `chat.db` and Contacts database at run time.
   No real messages, handles, names or snapshots are committed.
 - Nothing is sent anywhere; the tool only reads local files and writes the
-  snapshot and vault you name.
+  snapshot and vault you name. `classify --model` hands conversation text to
+  the `soh` command and nothing else; SoHoT runs the model locally or on a
+  node you set up.
 
 ## License
 
