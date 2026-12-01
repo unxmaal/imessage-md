@@ -122,12 +122,17 @@ ones. These are local observations; Apple does not document the column.
 
 To bring files back before a snapshot:
 
-- Messages, select a conversation, click the Info button, then Download at the
-  bottom. No Download button means the photos and videos are already on the Mac
-  or still arriving. This is per conversation; there is no documented
-  download-all. ([Apple](https://support.apple.com/en-md/guide/messages/icht02671c2f/14.0/mac/15.0),
+- System Settings, your Apple Account, iCloud, Messages, Sync Now. Apple does
+  not document that this downloads attachments, but on the first machine
+  measured it took them from 8% to 98% downloaded (1.9 GB to 26 GB) in about
+  an hour. It is done when the count of `transfer_state` 0 stops falling:
+  `sqlite3 -readonly ~/Library/Messages/chat.db "select transfer_state, count(*) from attachment group by 1"`
+- Per conversation instead: Messages, select a conversation, click the Info
+  button, then Download at the bottom.
+  ([Apple](https://support.apple.com/en-md/guide/messages/icht02671c2f/14.0/mac/15.0),
   [imessage-exporter FAQ](https://github.com/ReagentX/imessage-exporter/blob/develop/docs/faq.md))
-- Then run `snapshot` again; only new files are copied.
+- Then run `snapshot` again; only new files are copied. Make sure the disk has
+  room: attachments can be many times the size of `chat.db`.
 
 Avoid deleting attachments on the Mac to make room: users report it can remove
 them from iCloud and your other devices too. A Keep Messages setting other
