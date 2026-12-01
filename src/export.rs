@@ -35,7 +35,7 @@ use rusqlite::Connection;
 
 use crate::{
     contacts::Contacts,
-    snapshot::{CHAT_DB, CopyStats, copy_if_changed},
+    snapshot::{CHAT_DB, CopyStats, copy_if_changed, is_offloaded, transfer_states},
 };
 
 pub const STATE_FILE: &str = ".imessage-md-state.tsv";
@@ -66,6 +66,7 @@ pub struct Summary {
     pub year_files_unchanged: usize,
     pub attachments_copied: u64,
     pub attachments_skipped: u64,
+    pub attachments_offloaded: u64,
     pub attachments_missing: u64,
     pub unresolved_handles: usize,
     pub messages_without_chat: usize,
@@ -83,8 +84,11 @@ impl std::fmt::Display for Summary {
         )?;
         writeln!(
             f,
-            "attachments:            {} copied, {} already present, {} missing",
-            self.attachments_copied, self.attachments_skipped, self.attachments_missing
+            "attachments:            {} copied, {} already present, {} in iCloud only, {} missing",
+            self.attachments_copied,
+            self.attachments_skipped,
+            self.attachments_offloaded,
+            self.attachments_missing
         )?;
         writeln!(f, "unresolved handles:     {}", self.unresolved_handles)?;
         writeln!(f, "messages without chat:  {}", self.messages_without_chat)?;
@@ -265,6 +269,8 @@ struct Exporter<'a> {
     handles: HashMap<i32, String>,
     unresolved: BTreeSet<i32>,
     copy: CopyStats,
+    transfer: HashMap<i32, i64>,
+    offloaded: u64,
     missing: u64,
 }
 
@@ -458,8 +464,16 @@ impl Exporter<'_> {
                 .and_then(|f| snapshot_attachment_path(self.snapshot, f))
                 .filter(|p| p.is_file());
             let Some(src) = src else {
-                self.missing += 1;
-                lines.push(format!("*missing attachment: {}*", one_line(&display, 200)));
+                if is_offloaded(&self.transfer, att.rowid) {
+                    self.offloaded += 1;
+                    lines.push(format!(
+                        "*in iCloud, not downloaded: {}*",
+                        one_line(&display, 200)
+                    ));
+                } else {
+                    self.missing += 1;
+                    lines.push(format!("*missing attachment: {}*", one_line(&display, 200)));
+                }
                 continue;
             };
             let name = format!("{}-{}", att.rowid, sanitize(&display, 120));
@@ -677,6 +691,7 @@ pub fn export_with(
     let lookup = ChatToHandle::get_chat_lookup_map(&db).unwrap_or_default();
     let dedup = ChatToHandle::dedupe(&participants, &lookup, &groups, &chats);
 
+    let transfer = transfer_states(&db);
     let mut ex = Exporter {
         db,
         caps,
@@ -687,6 +702,8 @@ pub fn export_with(
         handles,
         unresolved: BTreeSet::new(),
         copy: CopyStats::default(),
+        transfer,
+        offloaded: 0,
         missing: 0,
     };
 
@@ -937,6 +954,7 @@ pub fn export_with(
 
     summary.attachments_copied = ex.copy.copied;
     summary.attachments_skipped = ex.copy.skipped;
+    summary.attachments_offloaded = ex.offloaded;
     summary.attachments_missing = ex.missing;
     summary.unresolved_handles = ex.unresolved.len();
     Ok(summary)

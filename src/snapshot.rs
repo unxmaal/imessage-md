@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -10,11 +11,17 @@ use rusqlite::{
     backup::{Backup, StepResult},
 };
 
+use crate::export::snapshot_attachment_path;
+
 pub const CHAT_DB: &str = "chat.db";
 pub const ATTACHMENTS: &str = "Attachments";
 pub const STICKER_CACHE: &str = "StickerCache";
 pub const ADDRESS_BOOK: &str = "AddressBook";
 pub const AB_FILE: &str = "AddressBook-v22.abcddb";
+
+/// `attachment.transfer_state` of a file that exists only in iCloud (measured: issue #3).
+pub const TRANSFER_NOT_DOWNLOADED: i64 = 0;
+const URL_BALLOON: &str = "com.apple.messages.URLBalloonProvider";
 
 /// How long a backup may sit on a busy or locked source before giving up.
 const BUSY_DEADLINE: Duration = Duration::from_secs(120);
@@ -30,6 +37,61 @@ pub struct CopyStats {
 pub struct SnapshotSummary {
     pub databases: u64,
     pub files: CopyStats,
+    pub attachments: AttachmentCounts,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AttachmentCounts {
+    pub on_disk: u64,
+    pub offloaded: u64,
+    pub missing: u64,
+}
+
+/// `attachment.transfer_state` by ROWID; empty when the column does not exist.
+pub fn transfer_states(db: &Connection) -> HashMap<i32, i64> {
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = db.prepare("SELECT ROWID, transfer_state FROM attachment") else {
+        return map;
+    };
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?)));
+    for (id, state) in rows.into_iter().flatten().flatten() {
+        if let Some(state) = state {
+            map.insert(id, state);
+        }
+    }
+    map
+}
+
+pub fn is_offloaded(states: &HashMap<i32, i64>, rowid: i32) -> bool {
+    states.get(&rowid) == Some(&TRANSFER_NOT_DOWNLOADED)
+}
+
+/// Attachments the export would render (link-preview thumbnails excluded), by where their file is.
+pub fn attachment_counts(db: &Connection, messages: &Path) -> Result<AttachmentCounts> {
+    let states = transfer_states(db);
+    let mut stmt = db.prepare(
+        "SELECT a.ROWID, a.filename FROM attachment a WHERE EXISTS (
+            SELECT 1 FROM message_attachment_join j JOIN message m ON m.ROWID = j.message_id
+            WHERE j.attachment_id = a.ROWID AND coalesce(m.balloon_bundle_id, '') != ?1)",
+    )?;
+    let mut rows = stmt.query([URL_BALLOON])?;
+    let mut counts = AttachmentCounts::default();
+    while let Some(r) = rows.next()? {
+        let rowid: i32 = r.get(0)?;
+        let filename: Option<String> = r.get(1)?;
+        let present = filename
+            .as_deref()
+            .and_then(|f| snapshot_attachment_path(messages, f))
+            .is_some_and(|p| p.is_file());
+        if present {
+            counts.on_disk += 1;
+        } else if is_offloaded(&states, rowid) {
+            counts.offloaded += 1;
+        } else {
+            counts.missing += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// Consistent copy of a live SQLite database through the online backup API.
@@ -164,6 +226,21 @@ pub fn snapshot(messages: &Path, address_book: &Path, out: &Path) -> Result<Snap
     backup_db(&chat, &out.join(CHAT_DB))?;
     summary.databases += 1;
 
+    let copy = Connection::open_with_flags(out.join(CHAT_DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    summary.attachments = attachment_counts(&copy, messages)?;
+    drop(copy);
+    let a = &summary.attachments;
+    println!(
+        "attachments:       {} on disk, {} in iCloud only, {} missing",
+        a.on_disk, a.offloaded, a.missing
+    );
+    if a.offloaded > 0 {
+        println!(
+            "                   iCloud-only attachments export as placeholders; to download \
+             them first, see the README, \"Attachments in iCloud\""
+        );
+    }
+
     for rel in address_books(address_book) {
         match backup_db(&address_book.join(&rel), &out.join(ADDRESS_BOOK).join(&rel)) {
             Ok(()) => summary.databases += 1,
@@ -222,6 +299,33 @@ mod tests {
         mirror_tree(&src, &dst, &mut s).unwrap();
         assert_eq!((s.copied, s.skipped), (1, 1));
         assert_eq!(fs::read(dst.join("g.pdf")).unwrap(), b"changed doc");
+    }
+
+    #[test]
+    fn counts_without_transfer_state_call_absent_files_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, balloon_bundle_id TEXT);
+             CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT);
+             CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+             INSERT INTO message VALUES (1, NULL);
+             INSERT INTO attachment VALUES (1, '~/Library/Messages/Attachments/a.jpg'),
+                 (2, '~/Library/Messages/Attachments/b.jpg'), (3, NULL);
+             INSERT INTO message_attachment_join VALUES (1, 1), (1, 2), (1, 3);",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join(ATTACHMENTS)).unwrap();
+        fs::write(dir.path().join("Attachments/a.jpg"), b"x").unwrap();
+        assert!(transfer_states(&db).is_empty());
+        assert_eq!(
+            attachment_counts(&db, dir.path()).unwrap(),
+            AttachmentCounts {
+                on_disk: 1,
+                offloaded: 0,
+                missing: 2
+            }
+        );
     }
 
     #[test]

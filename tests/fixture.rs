@@ -40,7 +40,8 @@ CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
 CREATE TABLE attachment (
     ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, uti TEXT, mime_type TEXT,
-    transfer_name TEXT, total_bytes INTEGER, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0
+    transfer_name TEXT, total_bytes INTEGER, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0,
+    transfer_state INTEGER DEFAULT 0
 );
 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
 ";
@@ -154,10 +155,14 @@ fn build() -> Fixture {
         INSERT INTO chat VALUES (5, 'iMessage;-;+15550100005', '+15550100005', 'iMessage', NULL);
         INSERT INTO chat_handle_join VALUES (1, 1), (3, 1), (3, 2), (3, 3), (4, 4), (5, 5);
         INSERT INTO attachment VALUES (1, 'att-1', '~/Library/Messages/Attachments/aa/00/A1/IMG_0001.jpg',
-            'public.jpeg', 'image/jpeg', 'IMG_0001.jpg', 3, 0, 0);
+            'public.jpeg', 'image/jpeg', 'IMG_0001.jpg', 3, 0, 0, 5);
         INSERT INTO attachment VALUES (2, 'att-2', '~/Library/Messages/Attachments/bb/01/A2/report.pdf',
-            'com.adobe.pdf', 'application/pdf', 'report.pdf', 10, 0, 0);
-        INSERT INTO message_attachment_join VALUES (2, 1), (5, 2);
+            'com.adobe.pdf', 'application/pdf', 'report.pdf', 10, 0, 0, 5);
+        INSERT INTO attachment VALUES (3, 'att-3', NULL,
+            'public.jpeg', 'image/jpeg', 'IMG_0003.jpg', 30, 0, 0, 0);
+        INSERT INTO attachment VALUES (4, 'att-4', '~/Library/Messages/Attachments/cc/02/A4/preview.pluginPayloadAttachment',
+            'public.jpeg', 'image/jpeg', 'preview.pluginPayloadAttachment', 5, 0, 1, 0);
+        INSERT INTO message_attachment_join VALUES (2, 1), (5, 2), (5, 3), (7, 4);
         ",
     )
     .unwrap();
@@ -437,9 +442,12 @@ fn exports_conversations_with_names_years_and_attachments() {
         "{y2024}"
     );
     assert!(
-        y2024.contains("*missing attachment: report.pdf*"),
+        y2024.contains(
+            "*missing attachment: report.pdf*\n*in iCloud, not downloaded: IMG_0003.jpg*\n"
+        ),
         "{y2024}"
     );
+    assert!(!y2024.contains("preview"), "{y2024}");
     assert!(
         y2024.contains("*00:09 Alice Example unsent a message*"),
         "{y2024}"
@@ -471,12 +479,46 @@ fn exports_conversations_with_names_years_and_attachments() {
         (
             s.attachments_copied,
             s.attachments_skipped,
+            s.attachments_offloaded,
             s.attachments_missing
         ),
-        (1, 0, 1)
+        (1, 0, 1, 1)
     );
     assert_eq!(s.unresolved_handles, 1);
     assert_eq!(s.messages_without_chat, 1);
+}
+
+#[test]
+fn snapshot_counts_offloaded_attachments_before_copying() {
+    let fx = build();
+    let s = snapshot::snapshot(&fx.messages(), &fx.address_book(), &fx.snap()).unwrap();
+    assert_eq!(
+        s.attachments,
+        snapshot::AttachmentCounts {
+            on_disk: 1,
+            offloaded: 1,
+            missing: 1
+        }
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_imessage-md"))
+        .args(["snapshot", "--out"])
+        .arg(fx.root.join("snap2"))
+        .arg("--messages")
+        .arg(fx.messages())
+        .arg("--address-book")
+        .arg(fx.address_book())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let counts = stdout.find("attachments:       1 on disk, 1 in iCloud only, 1 missing\n");
+    let files = stdout.find("files:");
+    assert!(counts.is_some() && counts < files, "{stdout}");
+    assert!(
+        stdout.contains("README, \"Attachments in iCloud\""),
+        "{stdout}"
+    );
 }
 
 #[test]

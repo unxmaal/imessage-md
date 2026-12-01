@@ -49,12 +49,15 @@ Messages is open:
 
 `--messages` and `--address-book` point it at other source directories.
 
+Before copying files it prints how many attachments are on disk, in iCloud
+only, or missing for another reason (link-preview thumbnails are not counted).
+
 ### `export --snapshot <dir> --out <vault dir>`
 
 Writes Markdown from the snapshot and never touches the live databases.
 Times are in the local time zone; `--utc` renders UTC instead. At the end it
 prints a summary: conversations, messages, year files written or unchanged,
-attachments copied, already present or missing, unresolved handles, and
+attachments copied, already present, in iCloud only or missing, unresolved handles, and
 messages that belong to no conversation.
 
 Run it again on a newer snapshot and it rewrites only year files whose content
@@ -94,9 +97,30 @@ same snapshot always produces byte-identical files.
   event lines, link previews as Markdown links.
 - Images and videos are embedded (`![[attachments/x.jpg]]`), other files linked
   (`[[attachments/x.pdf]]`). HEIC is copied as-is; Obsidian on macOS shows it.
-- Attachments offloaded to iCloud are not on disk. They appear as
-  `*missing attachment: name*` and are counted in the summary; they never stop
-  the export.
+- Attachments that are in iCloud only appear as
+  `*in iCloud, not downloaded: name*`; any other absent file as
+  `*missing attachment: name*`. Both are counted and never stop the export.
+
+## Attachments in iCloud
+
+With Messages in iCloud, a Mac keeps the message history but not every
+attachment file. An attachment whose `transfer_state` is 0 in `chat.db` has
+not been downloaded; one at 5 is on disk. On the first machine measured, 0
+accounted for 92% of attachments and was spread over every year, not just old
+ones. These are local observations; Apple does not document the column.
+
+To bring files back before a snapshot:
+
+- Messages, select a conversation, click the Info button, then Download at the
+  bottom. No Download button means the photos and videos are already on the Mac
+  or still arriving. This is per conversation; there is no documented
+  download-all. ([Apple](https://support.apple.com/en-md/guide/messages/icht02671c2f/14.0/mac/15.0),
+  [imessage-exporter FAQ](https://github.com/ReagentX/imessage-exporter/blob/develop/docs/faq.md))
+- Then run `snapshot` again; only new files are copied.
+
+Avoid deleting attachments on the Mac to make room: users report it can remove
+them from iCloud and your other devices too. A Keep Messages setting other
+than Forever deletes old conversations with their attachments.
 
 ## Privacy
 
