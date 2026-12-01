@@ -128,11 +128,15 @@ impl std::fmt::Display for Summary {
                 .iter()
                 .map(|(c, n)| format!("{c}: {n}"))
                 .collect();
+            let cats = if cats.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cats.join(", "))
+            };
             writeln!(
                 f,
-                "filtered:               {} into {FILTERED_DIR}/ ({}), {} folders moved",
+                "filtered:               {} into {FILTERED_DIR}/{cats}, {} folders moved",
                 self.filtered.values().sum::<usize>(),
-                cats.join(", "),
                 self.folders_moved
             )?;
         }
