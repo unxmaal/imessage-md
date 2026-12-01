@@ -474,7 +474,7 @@ fn exports_conversations_with_names_years_and_attachments() {
     );
 
     assert_eq!(s.conversations, 4);
-    assert_eq!(s.messages, 9);
+    assert_eq!(s.messages, 10);
     assert_eq!(
         (
             s.attachments_copied,
@@ -486,6 +486,137 @@ fn exports_conversations_with_names_years_and_attachments() {
     );
     assert_eq!(s.unresolved_handles, 1);
     assert_eq!(s.messages_without_chat, 1);
+    assert_eq!(s.orphans_in_conversations, 1);
+}
+
+fn insert_orphan(db: &Connection, m: Msg) {
+    let rowid = m.rowid;
+    insert(db, m);
+    db.execute(
+        "DELETE FROM chat_message_join WHERE message_id = ?1",
+        [rowid],
+    )
+    .unwrap();
+}
+
+fn add_orphans(fx: &Fixture) {
+    let db = fx.db();
+    insert_orphan(
+        &db,
+        Msg {
+            rowid: 30,
+            handle: 3,
+            unix: T2024 + 400,
+            text: Some("no one to one chat"),
+            ..Default::default()
+        },
+    );
+    insert_orphan(
+        &db,
+        Msg {
+            rowid: 31,
+            handle: 4,
+            unix: T2024 + 410,
+            item_type: 1,
+            ..Default::default()
+        },
+    );
+    insert_orphan(
+        &db,
+        Msg {
+            rowid: 32,
+            from_me: true,
+            unix: T2024 + 420,
+            text: Some("sent to nobody"),
+            ..Default::default()
+        },
+    );
+    insert_orphan(
+        &db,
+        Msg {
+            rowid: 33,
+            handle: 4,
+            unix: T2024 + 430,
+            text: Some("Laughed at \u{201c}who is driving\u{201d}"),
+            assoc: Some(format!("p:0/{}", guid(9))),
+            assoc_type: 2003,
+            ..Default::default()
+        },
+    );
+    insert_orphan(
+        &db,
+        Msg {
+            rowid: 34,
+            handle: 3,
+            unix: T2024 + 440,
+            text: Some("Liked \u{201c}gone\u{201d}"),
+            assoc: Some(format!("p:0/{}", guid(77))),
+            assoc_type: 2001,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn orphans_go_to_their_one_to_one_conversation_or_unfiled() {
+    let fx = build();
+    add_orphans(&fx);
+    let s = run(&fx);
+
+    assert!(
+        read(&fx, "Sam (2)/2024.md").contains("**Sam** 00:05\norphan\n"),
+        "orphan with a matching handle belongs in its 1:1 conversation"
+    );
+    let unknown = read(&fx, "_unfiled/+15550109999/2024.md");
+    assert!(
+        unknown.contains("**+15550109999** 00:11\nno one to one chat\n"),
+        "{unknown}"
+    );
+    let front = unknown
+        .split("\n---\n")
+        .next()
+        .unwrap()
+        .trim_start_matches("---\n");
+    let doc = &yaml_rust2::YamlLoader::load_from_str(front).unwrap()[0];
+    assert_eq!(doc["title"].as_str(), Some("+15550109999"));
+    assert!(doc["chat_guids"].as_vec().unwrap().is_empty());
+    assert_eq!(
+        doc["participants"][0]["handle"].as_str(),
+        Some("+15550109999")
+    );
+
+    let sam = read(&fx, "_unfiled/Sam/2024.md");
+    assert!(
+        sam.contains("*00:11 Sam added "),
+        "group event stays out of 1:1: {sam}"
+    );
+    assert!(!read(&fx, "Sam/2024.md").contains(" added "));
+    assert!(read(&fx, "_unfiled/Unknown/2024.md").contains("**Me** 00:12\nsent to nobody\n"));
+    assert!(
+        read(&fx, "Trip/2024.md").contains("who is driving\n*Reactions: 😂 Sam*\n"),
+        "orphan tapback attaches to its parent's conversation"
+    );
+
+    assert_eq!(s.messages_without_chat, 6);
+    assert_eq!(s.orphans_in_conversations, 1);
+    assert_eq!(s.orphans_unfiled, 3);
+    assert_eq!(s.unfiled_folders, 3);
+    assert_eq!(s.orphan_reactions, 1);
+    assert_eq!(
+        s.orphans_skipped.get("reaction to a message not exported"),
+        Some(&1)
+    );
+    let text = s.to_string();
+    assert!(
+        text.contains("messages without chat:  6: 1 into conversations, 3 into _unfiled/ (3 folders), 1 reactions, 1 skipped (reaction to a message not exported: 1)"),
+        "{text}"
+    );
+
+    let before = tree(&fx.vault());
+    let again = run(&fx);
+    assert_eq!(again.year_files_written, 0);
+    assert_eq!(again.unresolved_handles, s.unresolved_handles);
+    assert_eq!(tree(&fx.vault()), before);
 }
 
 #[test]
