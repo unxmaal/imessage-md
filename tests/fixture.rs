@@ -785,3 +785,488 @@ fn cli_refuses_paths_inside_a_git_work_tree() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("conversations:          4"));
 }
+
+// Synthetic senders nobody replied to: short codes, a business id, unknown phones.
+fn add_strangers(fx: &Fixture) {
+    let db = fx.db();
+    db.execute_batch(
+        "
+        INSERT INTO handle VALUES (7, '12345', 'SMS', NULL);
+        INSERT INTO handle VALUES (8, '55555', 'SMS', NULL);
+        INSERT INTO handle VALUES (9, '+15550107777', 'iMessage', NULL);
+        INSERT INTO handle VALUES (10, 'urn:biz:0000-test', 'iMessage', NULL);
+        INSERT INTO handle VALUES (11, '+15550108888', 'iMessage', NULL);
+        INSERT INTO chat VALUES (7, 'SMS;-;12345', '12345', 'SMS', NULL);
+        INSERT INTO chat VALUES (8, 'SMS;-;55555', '55555', 'SMS', NULL);
+        INSERT INTO chat VALUES (9, 'iMessage;-;+15550107777', '+15550107777', 'iMessage', NULL);
+        INSERT INTO chat VALUES (10, 'iMessage;-;urn:biz:0000-test', 'urn:biz:0000-test', 'iMessage', NULL);
+        INSERT INTO chat VALUES (11, 'iMessage;-;+15550108888', '+15550108888', 'iMessage', NULL);
+        INSERT INTO chat_handle_join VALUES (7, 7), (8, 8), (9, 9), (10, 10), (11, 11);
+        ",
+    )
+    .unwrap();
+    for (rowid, chat, text) in [
+        (40, 7, "Your test code is 000000"),
+        (41, 8, "Big sale today! Reply STOP to opt out"),
+        (42, 9, "Hi is this Dana? see https://example.com/x"),
+        (43, 10, "You have won a gift card, claim now"),
+        (44, 11, "hello?"),
+    ] {
+        insert(
+            &db,
+            Msg {
+                rowid,
+                chat,
+                handle: chat,
+                unix: T2024 + 600,
+                text: Some(text),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn labels_of(fx: &Fixture) -> imessage_md::labels::Labels {
+    imessage_md::labels::Labels::load(&fx.snap().join(imessage_md::labels::LABELS_FILE)).unwrap()
+}
+
+fn classify_cli(fx: &Fixture, extra: &[&str], soh: Option<&Path>) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_imessage-md"));
+    cmd.args(["classify", "--snapshot"])
+        .arg(fx.snap())
+        .args(extra);
+    if let Some(s) = soh {
+        cmd.env("IMESSAGE_MD_SOH", s);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn category(fx: &Fixture, key: &str) -> (String, String) {
+    let l = labels_of(fx);
+    let row = l.rows.get(key).unwrap_or_else(|| panic!("no row {key}"));
+    let (c, s, _) = l.resolve(row);
+    (c.to_string(), s)
+}
+
+fn stranger_fixture() -> Fixture {
+    let fx = build();
+    add_strangers(&fx);
+    snapshot::snapshot(&fx.messages(), &fx.address_book(), &fx.snap()).unwrap();
+    fx
+}
+
+#[test]
+fn classify_applies_the_rule_tier_and_reruns_only_changed_conversations() {
+    let fx = stranger_fixture();
+    let out = classify_cli(&fx, &[], None);
+    assert!(out.contains("9 new"), "{out}");
+
+    let expect = [
+        ("iMessage;-;+15550100001", "personal", "rule:replied"),
+        ("iMessage;-;+15550100004", "personal", "rule:contacts"),
+        ("iMessage;+;chat000000000003", "undecided", "rule:none"),
+        ("SMS;-;12345", "automated", "rule:short_code"),
+        ("SMS;-;55555", "marketing", "rule:opt_out"),
+        ("iMessage;-;urn:biz:0000-test", "spam", "rule:scam_phrase"),
+        ("iMessage;-;+15550107777", "undecided", "rule:none"),
+    ];
+    for (key, cat, src) in expect {
+        assert_eq!(
+            category(&fx, key),
+            (cat.to_string(), src.to_string()),
+            "{key}"
+        );
+    }
+    let l = labels_of(&fx);
+    assert_eq!(l.rows["SMS;-;12345"].kind, "short_code");
+    assert_eq!(l.rows["iMessage;+;chat000000000003"].kind, "group");
+    assert_eq!(l.rows["iMessage;-;+15550107777"].links, 1.0);
+    assert_eq!(l.rows["SMS;-;12345"].folder, "12345");
+
+    let path = fx.snap().join(imessage_md::labels::LABELS_FILE);
+    let first = fs::read(&path).unwrap();
+    let out = classify_cli(&fx, &[], None);
+    assert!(
+        out.contains("0 new, 0 with new messages, 9 unchanged"),
+        "{out}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), first, "rerun is byte-identical");
+
+    // A human label survives reruns; a new message reclassifies only its conversation.
+    let mut l = labels_of(&fx);
+    l.rows.get_mut("SMS;-;12345").unwrap().human = "spam".into();
+    l.rows
+        .get_mut("iMessage;-;+15550107777")
+        .unwrap()
+        .model_category = "spam".into();
+    l.save(&path).unwrap();
+    insert(
+        &fx.db(),
+        Msg {
+            rowid: 50,
+            chat: 9,
+            from_me: true,
+            unix: T2024 + 900,
+            text: Some("no, wrong person"),
+            ..Default::default()
+        },
+    );
+    snapshot::snapshot(&fx.messages(), &fx.address_book(), &fx.snap()).unwrap();
+    let out = classify_cli(&fx, &[], None);
+    assert!(
+        out.contains("0 new, 1 with new messages, 8 unchanged"),
+        "{out}"
+    );
+    assert_eq!(
+        category(&fx, "SMS;-;12345"),
+        ("spam".into(), "human".into())
+    );
+    let l = labels_of(&fx);
+    let row = &l.rows["iMessage;-;+15550107777"];
+    assert_eq!(
+        (row.rule.as_str(), row.model_category.as_str()),
+        ("replied", "")
+    );
+}
+
+fn fake_soh(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("soh");
+    fs::write(&path, format!("#!/bin/sh\nD='{}'\n{body}\n", dir.display())).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+const ANSWER: &str = r#"input=$(cat)
+n=$(ls "$D"/in-* 2>/dev/null | wc -l | tr -d ' ')
+printf '%s' "$input" > "$D/in-$n.txt"
+printf '%s\n' "$@" > "$D/args-$n.txt"
+case "$input" in
+  *Dana*) cat="wrong_number" ;;
+  *) cat="personal" ;;
+esac
+echo "model chose $cat" >&2
+echo "{\"ok\": true, \"answers\": {\"category\": \"$cat\"}, \"probabilities\": {\"category\": {\"$cat\": 0.9, \"spam\": 0.1}}, \"spec\": \"fake:decide-model\"}""#;
+
+#[test]
+fn model_tier_labels_undecided_conversations_through_soh() {
+    let fx = stranger_fixture();
+    // An attachment in an undecided conversation, to check its placeholder.
+    let db = fx.db();
+    db.execute_batch("INSERT INTO message_attachment_join VALUES (45, 1);")
+        .unwrap();
+    insert(
+        &db,
+        Msg {
+            rowid: 45,
+            chat: 11,
+            handle: 11,
+            unix: T2024 + 700,
+            text: Some("\u{FFFC}"),
+            ..Default::default()
+        },
+    );
+    drop(db);
+    snapshot::snapshot(&fx.messages(), &fx.address_book(), &fx.snap()).unwrap();
+    let bin = fx.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let soh = fake_soh(&bin, ANSWER);
+
+    let out = classify_cli(&fx, &["--model"], Some(&soh));
+    assert!(
+        out.contains("model tier:     3 classified, 0 remaining undecided"),
+        "{out}"
+    );
+    let l = labels_of(&fx);
+    let dana = &l.rows["iMessage;-;+15550107777"];
+    assert_eq!(dana.model_category, "wrong_number");
+    assert_eq!(dana.model_p, Some(0.9));
+    assert_eq!(dana.model_id, "fake:decide-model");
+    assert_eq!(
+        category(&fx, "iMessage;-;+15550107777"),
+        ("undecided".into(), "rule:none".into()),
+        "untrusted model answers do not label"
+    );
+    assert!(
+        l.rows["SMS;-;12345"].model_category.is_empty(),
+        "rule-decided rows are not sent"
+    );
+
+    let mut texts: Vec<String> = (0..3)
+        .map(|i| fs::read_to_string(bin.join(format!("in-{i}.txt"))).unwrap())
+        .collect();
+    texts.sort();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Unknown-1: Hi is this Dana? see https://example.com/x"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Unknown-1: hello?\nUnknown-1: [attachment]"),
+        "{texts:?}"
+    );
+    let trip = texts.iter().find(|t| t.contains("who is driving")).unwrap();
+    assert!(
+        trip.starts_with("Contact: who is driving\nUnknown-1: not me / - or me"),
+        "{trip}"
+    );
+    let args = fs::read_to_string(bin.join("args-0.txt")).unwrap();
+    assert!(
+        args.starts_with("local\ndecide\n--json\n--schema\n"),
+        "{args}"
+    );
+    assert!(args.contains("\"wrong_number\""), "{args}");
+
+    // Trusting the category applies it; a rerun asks nothing new.
+    let path = fx.snap().join(imessage_md::labels::LABELS_FILE);
+    let mut l = labels_of(&fx);
+    l.trusted.insert("wrong_number".into());
+    l.save(&path).unwrap();
+    let out = classify_cli(&fx, &["--model"], Some(&soh));
+    assert!(out.contains("0 classified, 0 remaining"), "{out}");
+    assert!(!bin.join("in-3.txt").exists());
+    assert_eq!(
+        category(&fx, "iMessage;-;+15550107777"),
+        ("wrong_number".into(), "model".into())
+    );
+}
+
+#[test]
+fn model_tier_stops_cleanly_when_soh_refuses_or_is_missing() {
+    let fx = stranger_fixture();
+    let bin = fx.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let soh = fake_soh(
+        &bin,
+        r#"cat > /dev/null
+n=$(ls "$D"/call-* 2>/dev/null | wc -l | tr -d ' ')
+touch "$D/call-$n"
+if [ "$n" = 0 ]; then
+  echo '{"ok": true, "answers": {"category": "spam"}, "probabilities": {"category": {"spam": 0.7}}, "spec": "fake"}'
+else
+  echo '{"ok": false, "error": "the GPU is held by another job"}'; exit 3
+fi"#,
+    );
+    let out = classify_cli(&fx, &["--model"], Some(&soh));
+    assert!(out.contains("1 classified, 2 remaining undecided"), "{out}");
+    assert!(
+        out.contains("stopped: refused: the GPU is held by another job"),
+        "{out}"
+    );
+    assert!(out.contains("rerun later: imessage-md classify"), "{out}");
+    let calls = fs::read_dir(&bin)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("call-")
+        })
+        .count();
+    assert_eq!(calls, 2, "no retry after a refusal");
+    let l = labels_of(&fx);
+    assert_eq!(
+        l.rows
+            .values()
+            .filter(|r| r.model_category == "spam")
+            .count(),
+        1,
+        "the answer before the refusal is kept"
+    );
+
+    let out = classify_cli(&fx, &["--model"], Some(&fx.root.join("no-such-soh")));
+    assert!(out.contains("0 classified, 2 remaining"), "{out}");
+    assert!(out.contains("stopped: cannot run"), "{out}");
+}
+
+#[test]
+fn review_sheet_and_eval_measure_rules_and_model() {
+    let fx = stranger_fixture();
+    let bin = fx.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let soh = fake_soh(&bin, ANSWER);
+    classify_cli(&fx, &["--model"], Some(&soh));
+    export::export(&fx.snap(), &fx.vault(), Zone::Utc).unwrap();
+
+    let bin_path = env!("CARGO_BIN_EXE_imessage-md");
+    let labels_cmd = |args: &[&str]| {
+        let out = Command::new(bin_path)
+            .arg("labels")
+            .args(args)
+            .arg("--snapshot")
+            .arg(fx.snap())
+            .arg("--vault")
+            .arg(fx.vault())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let out = labels_cmd(&["sheet"]);
+    assert!(out.contains("9 lines"), "{out}");
+    let sheet_path = fx.vault().join("_review/labels.md");
+    let sheet = fs::read_to_string(&sheet_path).unwrap();
+    assert!(
+        sheet.contains("- [[Alice Example/2024|Alice Example]] [kind:: phone] [label:: personal] [source:: rule:replied] [key:: iMessage;-;+15550100001] human:: \n"),
+        "{sheet}"
+    );
+    assert!(sheet.contains("[model:: wrong_number 0.90]"), "{sheet}");
+    labels_cmd(&["sheet"]);
+    assert_eq!(fs::read_to_string(&sheet_path).unwrap(), sheet);
+
+    let answers = [
+        ("SMS;-;12345", "spam"),
+        ("SMS;-;55555", "marketing"),
+        ("iMessage;-;+15550107777", "wrong"),
+        ("iMessage;+;chat000000000003", "personal"),
+        ("iMessage;-;+15550108888", "spam"),
+        ("iMessage;-;+15550100004", "bogus"),
+    ];
+    let filled: String = sheet
+        .lines()
+        .map(|l| {
+            let hit = answers
+                .iter()
+                .find(|(k, _)| l.contains(&format!("[key:: {k}]")));
+            match hit {
+                Some((_, a)) => format!("{l}{a}\n"),
+                None => format!("{l}\n"),
+            }
+        })
+        .collect();
+    fs::write(&sheet_path, filled).unwrap();
+
+    let out = labels_cmd(&[
+        "eval",
+        "--threshold",
+        "0.9",
+        "--min-n",
+        "1",
+        "--write-trusted",
+    ]);
+    assert!(out.contains("5 human labels read"), "{out}");
+    assert!(out.contains("human labels:   5"), "{out}");
+    assert!(
+        out.contains("model categories at precision >= 0.9 (n >= 1): wrong_number"),
+        "{out}"
+    );
+    let l = labels_of(&fx);
+    assert_eq!(l.rows["SMS;-;12345"].human, "spam");
+    assert_eq!(l.rows["iMessage;-;+15550107777"].human, "wrong_number");
+    assert!(l.rows["iMessage;-;+15550100004"].human.is_empty());
+    assert_eq!(
+        l.trusted.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["wrong_number"]
+    );
+    let e = imessage_md::review::eval(&l);
+    assert_eq!(e.rule.precision("marketing"), (1, 1));
+    assert_eq!(e.rule.precision("automated"), (0, 1));
+    assert_eq!(e.model.precision("personal"), (1, 2));
+    assert_eq!(e.model.precision("wrong_number"), (1, 1));
+
+    // Labelled rows leave the next sample.
+    labels_cmd(&["sheet"]);
+    let next = fs::read_to_string(&sheet_path).unwrap();
+    assert_eq!(
+        next.lines().filter(|l| l.starts_with("- ")).count(),
+        4,
+        "{next}"
+    );
+    assert!(!next.contains("[key:: SMS;-;12345]"));
+}
+
+fn export_hide(fx: &Fixture, hide: &[&str]) -> Summary {
+    let contacts = imessage_md::contacts::Contacts::load_snapshot(&fx.snap()).unwrap();
+    let filter = (!hide.is_empty()).then(|| export::Filter {
+        hide: hide.iter().map(|s| s.to_string()).collect(),
+        labels: labels_of(fx),
+    });
+    export::export_with(
+        &fx.snap(),
+        &fx.vault(),
+        Zone::Utc,
+        &contacts,
+        filter.as_ref(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn export_hide_moves_folders_in_and_out_of_filtered() {
+    let fx = stranger_fixture();
+    classify_cli(&fx, &[], None);
+    let path = fx.snap().join(imessage_md::labels::LABELS_FILE);
+    let mut l = labels_of(&fx);
+    l.rows.get_mut("iMessage;-;+15550100001").unwrap().human = "spam".into();
+    l.rows
+        .get_mut("iMessage;-;urn:biz:0000-test")
+        .unwrap()
+        .human = "personal".into();
+    l.save(&path).unwrap();
+
+    let plain = fx.root.join("plain");
+    export::export(&fx.snap(), &plain, Zone::Utc).unwrap();
+    let plain_tree = tree(&plain);
+
+    let s = export_hide(&fx, &["spam", "marketing"]);
+    assert_eq!(s.filtered.get("spam"), Some(&1), "{s}");
+    assert_eq!(s.filtered.get("marketing"), Some(&1), "{s}");
+    assert!(
+        s.to_string()
+            .contains("filtered:               2 into _filtered/ (marketing: 1, spam: 1)"),
+        "{s}"
+    );
+    assert!(
+        fx.vault()
+            .join("_filtered/marketing/55555/2024.md")
+            .is_file()
+    );
+    assert!(
+        fx.vault()
+            .join("_filtered/spam/Alice Example/2024.md")
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(
+            fx.vault()
+                .join("_filtered/spam/Alice Example/attachments/1-IMG_0001.jpg")
+        )
+        .unwrap(),
+        b"jpg"
+    );
+    assert!(!fx.vault().join("Alice Example").exists());
+    assert!(!fx.vault().join("55555").exists());
+    assert!(
+        fx.vault().join("urn_biz_0000-test/2024.md").is_file(),
+        "human label beats the spam rule"
+    );
+
+    let before = tree(&fx.vault());
+    let again = export_hide(&fx, &["spam", "marketing"]);
+    assert_eq!((again.year_files_written, again.folders_moved), (0, 0));
+    assert_eq!(tree(&fx.vault()), before);
+
+    let s = export_hide(&fx, &["marketing"]);
+    assert_eq!(s.folders_moved, 1);
+    assert!(fx.vault().join("Alice Example/2024.md").is_file());
+    assert!(!fx.vault().join("_filtered/spam").exists());
+
+    let s = export_hide(&fx, &[]);
+    assert_eq!((s.folders_moved, s.year_files_written), (1, 0));
+    assert!(!fx.vault().join("_filtered").exists());
+    assert_eq!(tree(&fx.vault()), plain_tree, "same as never hiding");
+}

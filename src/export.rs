@@ -35,12 +35,15 @@ use rusqlite::Connection;
 
 use crate::{
     contacts::Contacts,
+    labels::Labels,
     snapshot::{CHAT_DB, CopyStats, copy_if_changed, is_offloaded, transfer_states},
 };
 
 pub const STATE_FILE: &str = ".imessage-md-state.tsv";
 pub const ATTACHMENT_DIR: &str = "attachments";
 pub const UNFILED_DIR: &str = "_unfiled";
+pub const FILTERED_DIR: &str = "_filtered";
+pub const REVIEW_DIR: &str = "_review";
 const MAX_GROUP_NAMES: usize = 4;
 const REPLY_PREVIEW_CHARS: usize = 80;
 
@@ -77,6 +80,8 @@ pub struct Summary {
     pub orphan_reactions: usize,
     pub orphans_skipped: BTreeMap<&'static str, usize>,
     pub decode_failures: usize,
+    pub filtered: BTreeMap<String, usize>,
+    pub folders_moved: usize,
 }
 
 impl std::fmt::Display for Summary {
@@ -117,6 +122,24 @@ impl std::fmt::Display for Summary {
             write!(f, " ({})", reasons.join(", "))?;
         }
         writeln!(f)?;
+        if !self.filtered.is_empty() || self.folders_moved > 0 {
+            let cats: Vec<String> = self
+                .filtered
+                .iter()
+                .map(|(c, n)| format!("{c}: {n}"))
+                .collect();
+            let cats = if cats.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cats.join(", "))
+            };
+            writeln!(
+                f,
+                "filtered:               {} into {FILTERED_DIR}/{cats}, {} folders moved",
+                self.filtered.values().sum::<usize>(),
+                self.folders_moved
+            )?;
+        }
         write!(f, "undecodable rows:       {}", self.decode_failures)
     }
 }
@@ -253,6 +276,8 @@ fn tapback_label(t: &Tapback) -> String {
 }
 
 struct Conversation {
+    key: String,
+    dir: String,
     guids: Vec<String>,
     service: String,
     display_name: Option<String>,
@@ -272,6 +297,8 @@ struct Entry {
 enum EntryKind {
     Message {
         sender: String,
+        from_me: bool,
+        handle: Option<i32>,
         reply_to: Option<String>,
         lines: Vec<String>,
     },
@@ -284,19 +311,25 @@ struct Reaction {
     text: String,
 }
 
+struct Pending {
+    conv: usize,
+    src: PathBuf,
+    name: String,
+    display: String,
+}
+
 struct Exporter<'a> {
     db: Connection,
     caps: Capabilities,
     snapshot: &'a Path,
-    out: &'a Path,
     zone: Zone,
     contacts: &'a Contacts,
     handles: HashMap<i32, String>,
     unresolved: BTreeSet<i32>,
-    copy: CopyStats,
     transfer: HashMap<i32, i64>,
     offloaded: u64,
     missing: u64,
+    pending: Vec<Pending>,
 }
 
 impl Exporter<'_> {
@@ -468,7 +501,7 @@ impl Exporter<'_> {
         texts
     }
 
-    fn attachment_lines(&mut self, msg: &Message, folder: &str) -> Vec<String> {
+    fn attachment_lines(&mut self, msg: &Message, conv: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let atts = match Attachment::from_message(&self.db, msg, &self.caps) {
             Ok(a) => a,
@@ -502,15 +535,14 @@ impl Exporter<'_> {
                 continue;
             };
             let name = format!("{}-{}", att.rowid, sanitize(&display, 120));
-            let dst = self.out.join(folder).join(ATTACHMENT_DIR).join(&name);
-            if let Err(e) = copy_if_changed(&src, &dst, &mut self.copy) {
-                eprintln!("warning: {e:#}");
-                self.missing += 1;
-                lines.push(format!("*missing attachment: {}*", one_line(&display, 200)));
-                continue;
-            }
             let bang = if is_embeddable(&att, &name) { "!" } else { "" };
             lines.push(format!("{bang}[[{ATTACHMENT_DIR}/{name}]]"));
+            self.pending.push(Pending {
+                conv,
+                src,
+                name,
+                display,
+            });
         }
         lines
     }
@@ -540,7 +572,7 @@ impl Exporter<'_> {
     }
 }
 
-fn load_state(out: &Path) -> Result<BTreeMap<String, String>> {
+pub fn load_state(out: &Path) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     let path = out.join(STATE_FILE);
     if let Ok(text) = fs::read_to_string(&path) {
@@ -633,6 +665,7 @@ fn render_year(
                 sender,
                 reply_to,
                 lines,
+                ..
             } => {
                 let _ = write!(s, "\n**{}** {time}\n", sender.replace('*', "\\*"));
                 if let Some(parent) = reply_to {
@@ -685,7 +718,120 @@ fn folder_base(display: Option<&str>, names: &[String], identifier: &str) -> Str
 
 pub fn export(snapshot: &Path, out: &Path, zone: Zone) -> Result<Summary> {
     let contacts = Contacts::load_snapshot(snapshot)?;
-    export_with(snapshot, out, zone, &contacts)
+    export_with(snapshot, out, zone, &contacts, None)
+}
+
+/// Categories to move under `_filtered/`, and the labels that say which conversation is which.
+pub struct Filter {
+    pub hide: BTreeSet<String>,
+    pub labels: Labels,
+}
+
+struct Collected<'a> {
+    ex: Exporter<'a>,
+    convs: Vec<Conversation>,
+    previews: HashMap<String, (String, String)>,
+    reactions: HashMap<String, Vec<Reaction>>,
+    state: BTreeMap<String, String>,
+    summary: Summary,
+}
+
+/// One exported conversation as `classify` sees it.
+pub struct ConvView {
+    pub key: String,
+    pub guids: Vec<String>,
+    pub folder: String,
+    pub group: bool,
+    pub handles: Vec<String>,
+    pub messages: Vec<MsgView>,
+    pub entries: usize,
+    pub last_rowid: i32,
+}
+
+pub struct MsgView {
+    pub from_me: bool,
+    pub handle: Option<String>,
+    pub lines: Vec<String>,
+}
+
+/// Conversations as `export` would write them; folder names come from `vault`'s state file when given.
+pub fn conversations(
+    snapshot: &Path,
+    vault: Option<&Path>,
+    contacts: &Contacts,
+) -> Result<Vec<ConvView>> {
+    let c = collect(snapshot, vault, Zone::Utc, contacts)?;
+    let handles = &c.ex.handles;
+    let mut out = Vec::new();
+    for mut conv in c.convs {
+        if conv.entries.is_empty() {
+            continue;
+        }
+        conv.entries.sort_by_key(|e| (e.at, e.rowid));
+        let messages = conv
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::Message {
+                    from_me,
+                    handle,
+                    lines,
+                    ..
+                } => Some(MsgView {
+                    from_me: *from_me,
+                    handle: handle.and_then(|h| handles.get(&h).cloned()),
+                    lines: lines.clone(),
+                }),
+                EntryKind::Event(_) => None,
+            })
+            .collect();
+        out.push(ConvView {
+            key: conv.key,
+            group: conv.display_name.is_some() || conv.handle_ids.len() > 1,
+            handles: conv
+                .handle_ids
+                .iter()
+                .filter_map(|h| handles.get(h).cloned())
+                .collect(),
+            guids: conv.guids,
+            folder: conv.folder,
+            entries: conv.entries.len(),
+            last_rowid: conv.entries.iter().map(|e| e.rowid).max().unwrap_or(0),
+            messages,
+        });
+    }
+    Ok(out)
+}
+
+/// Move `folder` to `dir` when it sits at another known place (top level or any `_filtered/<category>/`).
+fn relocate(out: &Path, folder: &str, dir: &str) -> Result<bool> {
+    let dst = out.join(dir);
+    if dst.exists() {
+        return Ok(false);
+    }
+    let mut candidates = vec![out.join(folder)];
+    if let Ok(cats) = fs::read_dir(out.join(FILTERED_DIR)) {
+        let mut cats: Vec<PathBuf> = cats.flatten().map(|e| e.path()).collect();
+        cats.sort();
+        candidates.extend(cats.into_iter().map(|c| c.join(folder)));
+    }
+    let Some(src) = candidates.into_iter().find(|c| c.is_dir()) else {
+        return Ok(false);
+    };
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, &dst)
+        .with_context(|| format!("moving {} to {}", src.display(), dst.display()))?;
+    let filtered = out.join(FILTERED_DIR);
+    let mut up = src.parent();
+    while let Some(d) = up {
+        if !d.starts_with(&filtered) || fs::remove_dir(d).is_err() {
+            break;
+        }
+        up = d.parent();
+    }
+    Ok(true)
 }
 
 pub fn export_with(
@@ -693,13 +839,131 @@ pub fn export_with(
     out: &Path,
     zone: Zone,
     contacts: &Contacts,
+    filter: Option<&Filter>,
 ) -> Result<Summary> {
+    fs::create_dir_all(out)?;
+    let Collected {
+        mut ex,
+        mut convs,
+        previews,
+        reactions,
+        state,
+        mut summary,
+    } = collect(snapshot, Some(out), zone, contacts)?;
+
+    for conv in &mut convs {
+        if conv.entries.is_empty() {
+            continue;
+        }
+        let category = filter.and_then(|f| {
+            f.labels
+                .category_of(&conv.key, &conv.guids)
+                .filter(|c| f.hide.contains(*c))
+        });
+        conv.dir = match category {
+            Some(c) => {
+                *summary.filtered.entry(c.to_string()).or_default() += 1;
+                format!("{FILTERED_DIR}/{c}/{}", conv.folder)
+            }
+            None => conv.folder.clone(),
+        };
+        if relocate(out, &conv.folder, &conv.dir)? {
+            summary.folders_moved += 1;
+        }
+    }
+
+    let mut copy = CopyStats::default();
+    let mut failed: HashMap<usize, HashMap<String, String>> = HashMap::new();
+    for p in std::mem::take(&mut ex.pending) {
+        let dst = out
+            .join(&convs[p.conv].dir)
+            .join(ATTACHMENT_DIR)
+            .join(&p.name);
+        if let Err(e) = copy_if_changed(&p.src, &dst, &mut copy) {
+            eprintln!("warning: {e:#}");
+            ex.missing += 1;
+            failed.entry(p.conv).or_default().insert(
+                p.name,
+                format!("*missing attachment: {}*", one_line(&p.display, 200)),
+            );
+        }
+    }
+    let prefix = format!("[[{ATTACHMENT_DIR}/");
+    for (i, names) in failed {
+        for e in &mut convs[i].entries {
+            if let EntryKind::Message { lines, .. } = &mut e.kind {
+                for l in lines.iter_mut() {
+                    let name = l
+                        .trim_start_matches('!')
+                        .strip_prefix(&prefix)
+                        .and_then(|r| r.strip_suffix("]]"));
+                    if let Some(text) = name.and_then(|n| names.get(n)) {
+                        *l = text.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    for conv in &mut convs {
+        if conv.entries.is_empty() {
+            continue;
+        }
+        conv.entries.sort_by_key(|e| (e.at, e.rowid));
+        summary.conversations += 1;
+        for h in &conv.handle_ids {
+            ex.handle_name(*h);
+        }
+        let mut participants: Vec<(String, String)> = conv
+            .handle_ids
+            .iter()
+            .filter_map(|h| {
+                let handle = ex.handles.get(h)?.clone();
+                let name = contacts.name_for(&handle).unwrap_or(&handle).to_string();
+                Some((name, handle))
+            })
+            .collect();
+        participants.sort();
+        participants.dedup();
+        let mut by_year: BTreeMap<i32, Vec<&Entry>> = BTreeMap::new();
+        for e in &conv.entries {
+            by_year.entry(e.at.year()).or_default().push(e);
+        }
+        for (year, entries) in &by_year {
+            summary.messages += entries
+                .iter()
+                .filter(|e| matches!(e.kind, EntryKind::Message { .. }))
+                .count();
+            let text = render_year(conv, *year, entries, &previews, &reactions, &participants);
+            let path = out.join(&conv.dir).join(format!("{year}.md"));
+            if write_if_changed(&path, &text)? {
+                summary.year_files_written += 1;
+            } else {
+                summary.year_files_unchanged += 1;
+            }
+        }
+    }
+    save_state(out, &state)?;
+
+    summary.attachments_copied = copy.copied;
+    summary.attachments_skipped = copy.skipped;
+    summary.attachments_offloaded = ex.offloaded;
+    summary.attachments_missing = ex.missing;
+    summary.unresolved_handles = ex.unresolved.len();
+    Ok(summary)
+}
+
+fn collect<'a>(
+    snapshot: &'a Path,
+    out: Option<&Path>,
+    zone: Zone,
+    contacts: &'a Contacts,
+) -> Result<Collected<'a>> {
     let db_path = snapshot.join(CHAT_DB);
     let db = get_connection(&db_path)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .with_context(|| format!("opening {}", db_path.display()))?;
     let caps = Capabilities::determine(&db).map_err(|e| anyhow::anyhow!("{e}"))?;
-    fs::create_dir_all(out)?;
 
     let chats = Chat::by_rowid(&db).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut chat_guids: HashMap<i32, String> = HashMap::new();
@@ -726,15 +990,14 @@ pub fn export_with(
         db,
         caps,
         snapshot,
-        out,
         zone,
         contacts,
         handles,
         unresolved: BTreeSet::new(),
-        copy: CopyStats::default(),
         transfer,
         offloaded: 0,
         missing: 0,
+        pending: Vec::new(),
     };
 
     // Group chat rows into conversations.
@@ -777,6 +1040,11 @@ pub fn export_with(
             conv_of_chat.insert(*m, idx);
         }
         convs.push(Conversation {
+            key: guids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("chat:{}", first.chat_identifier)),
+            dir: String::new(),
             identifier: first.chat_identifier.clone(),
             guids,
             service: services.into_iter().collect::<Vec<_>>().join(", "),
@@ -788,16 +1056,21 @@ pub fn export_with(
     }
 
     // Stable folder names: reuse the state file's choice for any known chat guid.
-    let mut state = load_state(out)?;
+    let mut state = match out {
+        Some(o) => load_state(o)?,
+        None => BTreeMap::new(),
+    };
     let mut taken: HashSet<String> = state.values().map(|v| v.to_lowercase()).collect();
-    if let Ok(entries) = fs::read_dir(out) {
+    if let Some(Ok(entries)) = out.map(fs::read_dir) {
         for e in entries.flatten() {
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 taken.insert(e.file_name().to_string_lossy().to_lowercase());
             }
         }
     }
-    taken.insert(UNFILED_DIR.to_lowercase());
+    for reserved in [UNFILED_DIR, FILTERED_DIR, REVIEW_DIR] {
+        taken.insert(reserved.to_lowercase());
+    }
     let mut order: Vec<usize> = (0..convs.len()).collect();
     order.sort_by(|a, b| convs[*a].guids.cmp(&convs[*b].guids));
     for idx in order {
@@ -854,7 +1127,7 @@ pub fn export_with(
         .filter_map(|v| v.strip_prefix(&unfiled_prefix))
         .map(str::to_lowercase)
         .collect();
-    if let Ok(entries) = fs::read_dir(out.join(UNFILED_DIR)) {
+    if let Some(Ok(entries)) = out.map(|o| fs::read_dir(o.join(UNFILED_DIR))) {
         for e in entries.flatten() {
             unfiled_taken.insert(e.file_name().to_string_lossy().to_lowercase());
         }
@@ -983,6 +1256,8 @@ pub fn export_with(
                                         }
                                     };
                                     convs.push(Conversation {
+                                        key: format!("{UNFILED_DIR}:{handle}"),
+                                        dir: String::new(),
                                         guids: Vec::new(),
                                         service: String::new(),
                                         display_name: None,
@@ -1012,7 +1287,6 @@ pub fn export_with(
             }
             let who = ex.sender(&msg);
 
-            let folder = convs[conv_idx].folder.clone();
             let kind = if let Some(a) = msg.get_announcement() {
                 EntryKind::Event(ex.announcement(&who, a))
             } else if let Some(kind) = msg.shared_location_kind() {
@@ -1041,7 +1315,7 @@ pub fn export_with(
                 }
                 let is_app = matches!(msg.variant(), Variant::App(CustomBalloon::URL));
                 if !is_app {
-                    lines.extend(ex.attachment_lines(&msg, &folder));
+                    lines.extend(ex.attachment_lines(&msg, conv_idx));
                 }
                 let preview = if preview.is_empty() && msg.has_attachments() {
                     "(attachment)".to_string()
@@ -1051,6 +1325,8 @@ pub fn export_with(
                 previews.insert(msg.guid.clone(), (who.clone(), preview));
                 EntryKind::Message {
                     sender: who,
+                    from_me: msg.is_from_me(),
+                    handle: msg.handle_id.filter(|h| *h != 0),
                     reply_to: msg.thread_originator_guid.clone(),
                     lines,
                 }
@@ -1086,52 +1362,14 @@ pub fn export_with(
             .or_default() += lost;
     }
 
-    for conv in &mut convs {
-        if conv.entries.is_empty() {
-            continue;
-        }
-        conv.entries.sort_by_key(|e| (e.at, e.rowid));
-        summary.conversations += 1;
-        for h in &conv.handle_ids {
-            ex.handle_name(*h);
-        }
-        let mut participants: Vec<(String, String)> = conv
-            .handle_ids
-            .iter()
-            .filter_map(|h| {
-                let handle = ex.handles.get(h)?.clone();
-                let name = contacts.name_for(&handle).unwrap_or(&handle).to_string();
-                Some((name, handle))
-            })
-            .collect();
-        participants.sort();
-        participants.dedup();
-        let mut by_year: BTreeMap<i32, Vec<&Entry>> = BTreeMap::new();
-        for e in &conv.entries {
-            by_year.entry(e.at.year()).or_default().push(e);
-        }
-        for (year, entries) in &by_year {
-            summary.messages += entries
-                .iter()
-                .filter(|e| matches!(e.kind, EntryKind::Message { .. }))
-                .count();
-            let text = render_year(conv, *year, entries, &previews, &reactions, &participants);
-            let path = out.join(&conv.folder).join(format!("{year}.md"));
-            if write_if_changed(&path, &text)? {
-                summary.year_files_written += 1;
-            } else {
-                summary.year_files_unchanged += 1;
-            }
-        }
-    }
-    save_state(out, &state)?;
-
-    summary.attachments_copied = ex.copy.copied;
-    summary.attachments_skipped = ex.copy.skipped;
-    summary.attachments_offloaded = ex.offloaded;
-    summary.attachments_missing = ex.missing;
-    summary.unresolved_handles = ex.unresolved.len();
-    Ok(summary)
+    Ok(Collected {
+        ex,
+        convs,
+        previews,
+        reactions,
+        state,
+        summary,
+    })
 }
 
 #[cfg(test)]
