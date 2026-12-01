@@ -55,7 +55,7 @@ Writes Markdown from the snapshot and never touches the live databases.
 Times are in the local time zone; `--utc` renders UTC instead. At the end it
 prints a summary: conversations, messages, year files written or unchanged,
 attachments copied, already present or missing, unresolved handles, and
-messages that belong to no conversation.
+where the messages that belong to no conversation went.
 
 Run it again on a newer snapshot and it rewrites only year files whose content
 changed and copies only attachments that are not already in the vault. The
@@ -74,6 +74,9 @@ same snapshot always produces byte-identical files.
       1240-report.pdf
   Trip/
     2024.md
+  _unfiled/
+    +15550109999/
+      2017.md
 ```
 
 - A conversation folder is named after the group's name, or the contact names
@@ -83,6 +86,14 @@ same snapshot always produces byte-identical files.
   if a contact is renamed later; the mapping lives in the state file.
 - Chats that Messages split across iMessage, SMS and RCS for the same people
   are merged into one conversation, as imessage-exporter does.
+- Messages whose chat row is gone (Messages sometimes deletes a chat but
+  leaves its messages; imessage-exporter calls them orphaned) are not dropped.
+  An ordinary message whose handle has exactly one one-to-one conversation goes
+  into it. Everything else, including group membership events of deleted
+  groups, goes to `_unfiled/<name or handle>/` with the same layout
+  (`_unfiled/Unknown/` when there is no handle). Orphan tapbacks attach to
+  their parent wherever it is. The summary counts each destination and any
+  skips with their reason.
 - Each year file starts with YAML frontmatter: `title`, `group_name` (for
   named groups), `year`, `service`, `chat_guids`, `participants` (name and
   handle) and `messages`.

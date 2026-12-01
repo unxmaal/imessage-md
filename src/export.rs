@@ -40,6 +40,7 @@ use crate::{
 
 pub const STATE_FILE: &str = ".imessage-md-state.tsv";
 pub const ATTACHMENT_DIR: &str = "attachments";
+pub const UNFILED_DIR: &str = "_unfiled";
 const MAX_GROUP_NAMES: usize = 4;
 const REPLY_PREVIEW_CHARS: usize = 80;
 
@@ -69,6 +70,11 @@ pub struct Summary {
     pub attachments_missing: u64,
     pub unresolved_handles: usize,
     pub messages_without_chat: usize,
+    pub orphans_in_conversations: usize,
+    pub orphans_unfiled: usize,
+    pub unfiled_folders: usize,
+    pub orphan_reactions: usize,
+    pub orphans_skipped: BTreeMap<&'static str, usize>,
     pub decode_failures: usize,
 }
 
@@ -87,7 +93,26 @@ impl std::fmt::Display for Summary {
             self.attachments_copied, self.attachments_skipped, self.attachments_missing
         )?;
         writeln!(f, "unresolved handles:     {}", self.unresolved_handles)?;
-        writeln!(f, "messages without chat:  {}", self.messages_without_chat)?;
+        let skipped: usize = self.orphans_skipped.values().sum();
+        write!(
+            f,
+            "messages without chat:  {}: {} into conversations, {} into {UNFILED_DIR}/ ({} folders), {} reactions, {} skipped",
+            self.messages_without_chat,
+            self.orphans_in_conversations,
+            self.orphans_unfiled,
+            self.unfiled_folders,
+            self.orphan_reactions,
+            skipped
+        )?;
+        if skipped > 0 {
+            let reasons: Vec<String> = self
+                .orphans_skipped
+                .iter()
+                .map(|(r, n)| format!("{r}: {n}"))
+                .collect();
+            write!(f, " ({})", reasons.join(", "))?;
+        }
+        writeln!(f)?;
         write!(f, "undecodable rows:       {}", self.decode_failures)
     }
 }
@@ -547,13 +572,18 @@ fn render_year(
 ) -> String {
     let mut s = String::new();
     s.push_str("---\n");
-    let _ = writeln!(s, "title: {}", yaml_str(&conv.folder));
+    let title = conv.folder.rsplit('/').next().unwrap_or(&conv.folder);
+    let _ = writeln!(s, "title: {}", yaml_str(title));
     if let Some(n) = &conv.display_name {
         let _ = writeln!(s, "group_name: {}", yaml_str(n));
     }
     let _ = writeln!(s, "year: {year}");
     let _ = writeln!(s, "service: {}", yaml_str(&conv.service));
-    s.push_str("chat_guids:\n");
+    s.push_str(if conv.guids.is_empty() {
+        "chat_guids: []\n"
+    } else {
+        "chat_guids:\n"
+    });
     for g in &conv.guids {
         let _ = writeln!(s, "  - {}", yaml_str(g));
     }
@@ -750,6 +780,7 @@ pub fn export_with(
             }
         }
     }
+    taken.insert(UNFILED_DIR.to_lowercase());
     let mut order: Vec<usize> = (0..convs.len()).collect();
     order.sort_by(|a, b| convs[*a].guids.cmp(&convs[*b].guids));
     for idx in order {
@@ -786,6 +817,37 @@ pub fn export_with(
         convs[idx].folder = folder;
     }
 
+    let mut one_to_one: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, c) in convs.iter().enumerate() {
+        let hs: BTreeSet<&String> = c
+            .handle_ids
+            .iter()
+            .filter_map(|h| ex.handles.get(h))
+            .collect();
+        if c.display_name.is_none() && hs.len() == 1 {
+            one_to_one
+                .entry(hs.into_iter().next().unwrap().clone())
+                .or_default()
+                .push(i);
+        }
+    }
+    let unfiled_prefix = format!("{UNFILED_DIR}/");
+    let mut unfiled_taken: HashSet<String> = state
+        .values()
+        .filter_map(|v| v.strip_prefix(&unfiled_prefix))
+        .map(str::to_lowercase)
+        .collect();
+    if let Ok(entries) = fs::read_dir(out.join(UNFILED_DIR)) {
+        for e in entries.flatten() {
+            unfiled_taken.insert(e.file_name().to_string_lossy().to_lowercase());
+        }
+    }
+    let mut unfiled: HashMap<String, usize> = HashMap::new();
+    let mut unfiled_services: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut orphan_seen: HashSet<i32> = HashSet::new();
+    let mut tapback_seen: HashSet<i32> = HashSet::new();
+    let mut orphan_targets: Vec<String> = Vec::new();
+
     // Count only handles seen in exported conversations, not ones named while allocating folders.
     ex.unresolved.clear();
     let mut summary = Summary::default();
@@ -810,35 +872,128 @@ pub fn export_with(
                     continue;
                 }
             };
-            let Some(conv_idx) = msg.chat_rowid().and_then(|c| conv_of_chat.get(&c).copied())
-            else {
+            let chat_conv = msg.chat_rowid().and_then(|c| conv_of_chat.get(&c).copied());
+            let orphan = chat_conv.is_none();
+            if orphan {
+                if !orphan_seen.insert(msg.rowid) {
+                    continue;
+                }
                 summary.messages_without_chat += 1;
-                continue;
-            };
-            if !seen.insert((conv_idx, msg.rowid)) {
-                continue;
             }
             let at = ex.zone.naive(msg.date().unwrap_or_default());
-            let who = ex.sender(&msg);
 
             if let Variant::Tapback(_, action, tapback) = msg.variant() {
-                if action == TapbackAction::Added
-                    && let Some((_, target)) = msg.clean_associated_guid()
-                {
-                    reactions
-                        .entry(target.to_string())
-                        .or_default()
-                        .push(Reaction {
+                if !tapback_seen.insert(msg.rowid) {
+                    continue;
+                }
+                let target = msg.clean_associated_guid().map(|(_, t)| t.to_string());
+                match target {
+                    Some(target) if action == TapbackAction::Added => {
+                        let who = ex.sender(&msg);
+                        if orphan {
+                            summary.orphan_reactions += 1;
+                            orphan_targets.push(target.clone());
+                        }
+                        reactions.entry(target).or_default().push(Reaction {
                             at,
                             rowid: msg.rowid,
                             text: format!("{} {who}", tapback_label(&tapback)),
                         });
+                    }
+                    _ if orphan => {
+                        *summary
+                            .orphans_skipped
+                            .entry("tapback removal")
+                            .or_default() += 1;
+                    }
+                    _ => {}
                 }
                 continue;
             }
             if matches!(msg.variant(), Variant::Vote | Variant::PollUpdate) {
+                if orphan {
+                    *summary.orphans_skipped.entry("poll vote").or_default() += 1;
+                }
                 continue;
             }
+            let conv_idx = match chat_conv {
+                Some(i) => i,
+                None => {
+                    let is_event = msg.item_type != 0
+                        || msg.get_announcement().is_some()
+                        || msg.shared_location_kind().is_some()
+                        || matches!(msg.variant(), Variant::SharePlay);
+                    let handle = msg
+                        .handle_id
+                        .filter(|h| *h != 0)
+                        .and_then(|h| ex.handles.get(&h).cloned());
+                    let home = handle
+                        .as_ref()
+                        .filter(|_| !is_event)
+                        .and_then(|h| one_to_one.get(h))
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0]);
+                    match home {
+                        Some(i) => {
+                            summary.orphans_in_conversations += 1;
+                            i
+                        }
+                        None => {
+                            let handle = handle.unwrap_or_default();
+                            let i = match unfiled.get(&handle) {
+                                Some(i) => *i,
+                                None => {
+                                    let key = format!("{UNFILED_DIR}:{handle}");
+                                    let folder = match state.get(&key) {
+                                        Some(f) => f.clone(),
+                                        None => {
+                                            let name = if handle.is_empty() {
+                                                "Unknown"
+                                            } else {
+                                                contacts.name_for(&handle).unwrap_or(&handle)
+                                            };
+                                            let base = sanitize(name, 100);
+                                            let mut leaf = base.clone();
+                                            let mut n = 2;
+                                            while unfiled_taken.contains(&leaf.to_lowercase()) {
+                                                leaf = format!("{base} ({n})");
+                                                n += 1;
+                                            }
+                                            unfiled_taken.insert(leaf.to_lowercase());
+                                            let f = format!("{unfiled_prefix}{leaf}");
+                                            state.insert(key, f.clone());
+                                            f
+                                        }
+                                    };
+                                    convs.push(Conversation {
+                                        guids: Vec::new(),
+                                        service: String::new(),
+                                        display_name: None,
+                                        identifier: handle.clone(),
+                                        handle_ids: BTreeSet::new(),
+                                        folder,
+                                        entries: Vec::new(),
+                                    });
+                                    unfiled.insert(handle, convs.len() - 1);
+                                    convs.len() - 1
+                                }
+                            };
+                            if let Some(h) = msg.handle_id.filter(|h| ex.handles.contains_key(h)) {
+                                convs[i].handle_ids.insert(h);
+                            }
+                            if let Some(s) = msg.service.as_deref().filter(|s| !s.is_empty()) {
+                                unfiled_services.entry(i).or_default().insert(s.to_string());
+                            }
+                            summary.orphans_unfiled += 1;
+                            i
+                        }
+                    }
+                }
+            };
+            if !seen.insert((conv_idx, msg.rowid)) {
+                continue;
+            }
+            let who = ex.sender(&msg);
 
             let folder = convs[conv_idx].folder.clone();
             let kind = if let Some(a) = msg.get_announcement() {
@@ -893,6 +1048,25 @@ pub fn export_with(
     }
     for rs in reactions.values_mut() {
         rs.sort_by_key(|r| (r.at, r.rowid));
+    }
+    for (i, services) in unfiled_services {
+        convs[i].service = services.into_iter().collect::<Vec<_>>().join(", ");
+    }
+    summary.unfiled_folders = unfiled.len();
+    let rendered: HashSet<&str> = convs
+        .iter()
+        .flat_map(|c| c.entries.iter().map(|e| e.guid.as_str()))
+        .collect();
+    let lost = orphan_targets
+        .iter()
+        .filter(|t| !rendered.contains(t.as_str()))
+        .count();
+    if lost > 0 {
+        summary.orphan_reactions -= lost;
+        *summary
+            .orphans_skipped
+            .entry("reaction to a message not exported")
+            .or_default() += lost;
     }
 
     for conv in &mut convs {
