@@ -1,0 +1,18 @@
+[package]
+name = "imessage-md"
+version = "0.1.0"
+edition = "2024"
+description = "Export macOS Messages history to Markdown for Obsidian"
+license = "MIT"
+repository = "https://github.com/unxmaal/imessage-md"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+imessage-database = "5.0.1"
+# Must match the version imessage-database pins; only adds the backup API.
+rusqlite = { version = "=0.41.1", features = ["backup", "bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
+yaml-rust2 = "0.10"
